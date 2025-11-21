@@ -1,0 +1,195 @@
+import streamlit as st
+import sqlite3
+import pandas as pd
+from datetime import datetime
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+
+# --- 1. 데이터베이스 설정 (SQLite) ---
+def init_db():
+    conn = sqlite3.connect('workflow.db')
+    c = conn.cursor()
+    # 프로젝트 테이블
+    c.execute('''CREATE TABLE IF NOT EXISTS projects 
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)''')
+    # 업무 테이블
+    c.execute('''CREATE TABLE IF NOT EXISTS tasks 
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                  project_id INTEGER, 
+                  content TEXT, 
+                  is_important BOOLEAN, 
+                  is_completed BOOLEAN, 
+                  completed_at TIMESTAMP,
+                  created_at TIMESTAMP)''')
+    conn.commit()
+    conn.close()
+
+def add_task(project_id, content, is_important):
+    conn = sqlite3.connect('workflow.db')
+    c = conn.cursor()
+    c.execute("INSERT INTO tasks (project_id, content, is_important, is_completed, created_at) VALUES (?, ?, ?, ?, ?)",
+              (project_id, content, is_important, False, datetime.now()))
+    conn.commit()
+    conn.close()
+
+def toggle_task(task_id, current_status):
+    conn = sqlite3.connect('workflow.db')
+    c = conn.cursor()
+    new_status = not current_status
+    completed_at = datetime.now() if new_status else None
+    c.execute("UPDATE tasks SET is_completed = ?, completed_at = ? WHERE id = ?", (new_status, completed_at, task_id))
+    conn.commit()
+    conn.close()
+
+def get_tasks(project_id=None):
+    conn = sqlite3.connect('workflow.db')
+    query = "SELECT * FROM tasks"
+    if project_id:
+        query += f" WHERE project_id = {project_id}"
+    df = pd.read_sql(query, conn)
+    conn.close()
+    return df
+
+# --- 2. 앱 UI 및 로직 ---
+st.set_page_config(page_title="WorkFlow", page_icon="✅", layout="wide")
+
+# 초기화
+init_db()
+
+# 사이드바: 설정 및 프로젝트 관리
+with st.sidebar:
+    st.header("🗂 프로젝트 관리")
+    new_project = st.text_input("새 프로젝트 추가")
+    if st.button("프로젝트 생성"):
+        if new_project:
+            conn = sqlite3.connect('workflow.db')
+            c = conn.cursor()
+            c.execute("INSERT INTO projects (name) VALUES (?)", (new_project,))
+            conn.commit()
+            conn.close()
+            st.success(f"'{new_project}' 생성 완료!")
+            st.rerun()
+
+    st.divider()
+    
+    # 이메일 설정 (실제 발송용)
+    st.header("📧 이메일 설정")
+    sender_email = st.text_input("보내는 사람 (Gmail)", placeholder="example@gmail.com")
+    sender_password = st.text_input("앱 비밀번호", type="password", help="Gmail 설정에서 생성한 앱 비밀번호")
+    receiver_email = st.text_input("받는 사람 (상사)", placeholder="boss@company.com")
+
+# 메인 화면
+st.title("✅ WorkFlow : 업무 관리 & 자동 보고")
+
+# 프로젝트 선택 탭
+conn = sqlite3.connect('workflow.db')
+projects = pd.read_sql("SELECT * FROM projects", conn)
+conn.close()
+
+if projects.empty:
+    st.info("👈 사이드바에서 첫 번째 프로젝트를 만들어보세요!")
+else:
+    project_options = {row['id']: row['name'] for index, row in projects.iterrows()}
+    selected_project_id = st.selectbox("프로젝트 선택", options=project_options.keys(), format_func=lambda x: project_options[x])
+
+    # 할 일 추가 입력창
+    col1, col2, col3 = st.columns([3, 1, 1])
+    with col1:
+        task_content = st.text_input("할 일을 입력하세요", key="new_task")
+    with col2:
+        is_important = st.checkbox("중요 🔥")
+    with col3:
+        if st.button("추가", use_container_width=True):
+            if task_content:
+                add_task(selected_project_id, task_content, is_important)
+                st.rerun()
+
+    st.divider()
+
+    # 할 일 목록 표시 (Notion 스타일)
+    tasks = get_tasks(selected_project_id)
+    
+    # 미완료 업무
+    st.subheader("📝 할 일")
+    for index, row in tasks[tasks['is_completed'] == 0].iterrows():
+        col_check, col_text = st.columns([0.5, 9.5])
+        with col_check:
+            if st.checkbox("", key=f"check_{row['id']}", value=False):
+                toggle_task(row['id'], False)
+                st.rerun()
+        with col_text:
+            display_text = f"**{row['content']}**" if row['is_important'] else row['content']
+            if row['is_important']:
+                st.markdown(f"🔥 {display_text}")
+            else:
+                st.markdown(display_text)
+
+    # 완료된 업무
+    st.subheader("🎉 완료됨")
+    for index, row in tasks[tasks['is_completed'] == 1].iterrows():
+        col_check, col_text = st.columns([0.5, 9.5])
+        with col_check:
+            if st.checkbox("", key=f"uncheck_{row['id']}", value=True):
+                toggle_task(row['id'], True)
+                st.rerun()
+        with col_text:
+            st.markdown(f"~~{row['content']}~~ (완료: {pd.to_datetime(row['completed_at']).strftime('%H:%M')})")
+
+# --- 3. 핵심 기능: 자동 업무 보고 생성기 ---
+st.divider()
+st.header("📢 퇴근 전 업무 보고 자동 생성")
+
+if st.button("🚀 오늘 업무 보고서 생성하기"):
+    # 오늘 완료된 업무 로직
+    conn = sqlite3.connect('workflow.db')
+    # 오늘 날짜의 완료된 업무만 필터링 (SQL)
+    today_tasks_query = """
+    SELECT t.content, p.name as project_name 
+    FROM tasks t
+    JOIN projects p ON t.project_id = p.id
+    WHERE t.is_completed = 1 
+    AND date(t.completed_at) = date('now', 'localtime')
+    """
+    today_completed = pd.read_sql(today_tasks_query, conn)
+    conn.close()
+
+    # 보고서 텍스트 생성
+    report_text = f"제목: {datetime.now().strftime('%Y-%m-%d')} 일일 업무 보고\n\n"
+    report_text += "안녕하십니까, 금일 업무 진행 현황 보고 드립니다.\n\n"
+
+    if not today_completed.empty:
+        grouped = today_completed.groupby('project_name')
+        for project, items in grouped:
+            report_text += f"[{project}]\n"
+            for idx, row in items.iterrows():
+                report_text += f"- {row['content']}\n"
+            report_text += "\n"
+    else:
+        report_text += "금일 시스템상 완료 처리된 업무가 없습니다.\n"
+
+    report_text += "\n이상입니다.\n감사합니다."
+
+    # 화면에 미리보기 표시
+    st.text_area("메일 미리보기 (복사해서 사용 가능)", report_text, height=300)
+
+    # 이메일 자동 발송 로직
+    if sender_email and sender_password and receiver_email:
+        try:
+            msg = MIMEMultipart()
+            msg['From'] = sender_email
+            msg['To'] = receiver_email
+            msg['Subject'] = f"[업무보고] {datetime.now().strftime('%Y-%m-%d')} 일일 업무 현황"
+            msg.attach(MIMEText(report_text, 'plain'))
+
+            # Gmail SMTP 서버 사용 (가정)
+            server = smtplib.SMTP('smtp.gmail.com', 587)
+            server.starttls()
+            server.login(sender_email, sender_password)
+            server.send_message(msg)
+            server.quit()
+            st.success("✅ 메일이 성공적으로 발송되었습니다!")
+        except Exception as e:
+            st.error(f"메일 발송 실패: {e}")
+    else:
+        st.warning("이메일 발송을 원하시면 사이드바에 이메일 정보를 입력해주세요.")
